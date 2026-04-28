@@ -10,8 +10,33 @@ import os
 import time
 import signal
 import sys
+import tempfile
+import platform
 from datetime import datetime
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Tuple
+
+# 在导入matplotlib之前设置缓存目录，避免警告
+_mpf_config_dir: Optional[str] = None
+try:
+    # 检查默认matplotlib目录是否可写
+    home = os.path.expanduser("~")
+    default_mpf_dir = os.path.join(home, '.matplotlib')
+    
+    if not os.path.exists(default_mpf_dir):
+        try:
+            os.makedirs(default_mpf_dir, mode=0o700)
+        except (OSError, PermissionError):
+            # 无法创建默认目录，使用临时目录
+            _mpf_config_dir = tempfile.mkdtemp(prefix='matplotlib_')
+            os.environ['MPLCONFIGDIR'] = _mpf_config_dir
+    elif not os.access(default_mpf_dir, os.W_OK | os.R_OK):
+        # 默认目录存在但不可读写，使用临时目录
+        _mpf_config_dir = tempfile.mkdtemp(prefix='matplotlib_')
+        os.environ['MPLCONFIGDIR'] = _mpf_config_dir
+except Exception:
+    # 任何错误都使用临时目录
+    _mpf_config_dir = tempfile.mkdtemp(prefix='matplotlib_')
+    os.environ['MPLCONFIGDIR'] = _mpf_config_dir
 
 try:
     import psutil
@@ -26,7 +51,6 @@ try:
     import matplotlib.dates as mdates
     
     # 设置中文字体
-    import platform
     system = platform.system()
     if system == 'Windows':
         plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'SimSun', 'Arial Unicode MS']
@@ -68,6 +92,18 @@ class ProcessMonitor:
         self.samples: List[Dict[str, Any]] = []
         self.running = False
         self.start_time: Optional[float] = None
+        
+        # 退出原因追踪
+        self.exit_reason: str = "unknown"
+        self.exit_details: str = ""
+        
+        # 采样间隔追踪（用于检测漂移）
+        self.actual_intervals: List[float] = []
+        self.missed_samples: int = 0
+        self.dropped_samples: int = 0
+        
+        # CPU采样预热状态
+        self._cpu_warmed_up: bool = False
         
     def find_process(self) -> bool:
         """根据目标找到进程"""
@@ -175,46 +211,89 @@ class ProcessMonitor:
         print("\n收到停止信号，正在停止监控...")
         self.running = False
     
-    def _cpu_warmup(self):
+    def _cpu_warmup(self) -> bool:
         """CPU采样预热 - 确保首次采样能获得真实值
         
         psutil的cpu_percent工作原理:
         - 第一次调用(interval=0): 返回0.0，但记录当前时间戳
         - 第二次调用(interval=0): 返回自上次调用以来的CPU百分比
         
-        为了确保首次采样就有真实值，我们需要:
-        1. 先调用一次cpu_percent(interval=0) 记录基准时间
-        2. 等待一个完整的采样间隔
-        3. 这样第一次正式采样就能获得真实值
+        改进的预热策略：
+        1. 调用一次cpu_percent(interval=0) 记录基准时间
+        2. 等待完整的采样间隔（确保有足够时间计算CPU百分比）
+        3. 再调用一次获取真实值（如果是0，再等待并重试）
+        4. 确保预热完成后第一个正式采样值不是0
         """
         try:
             # 第一次调用：记录基准时间
             self.process.cpu_percent(interval=0)
             
-            # 预热间隔：使用采样间隔的一半或0.5秒（取较小值），但至少0.2秒
-            warmup_interval = min(self.interval / 2, 0.5)
-            warmup_interval = max(warmup_interval, 0.2)
+            # 预热间隔：至少等待0.5秒，或者采样间隔（取较大值）
+            # 确保有足够时间让psutil计算准确的CPU百分比
+            warmup_interval = max(self.interval, 0.5)
             
             print(f"CPU采样预热中... (等待 {warmup_interval:.1f}秒)")
             time.sleep(warmup_interval)
             
-            # 第二次调用：获取预热后的CPU值（仅用于验证，不记录）
+            # 第二次调用：获取预热后的CPU值
             warmup_cpu = self.process.cpu_percent(interval=0)
-            print(f"预热完成，初始CPU采样值: {warmup_cpu:.1f}%")
             
+            # 如果CPU值为0，可能是进程确实空闲，也可能是预热不够
+            # 再等待一小段时间并重试一次，确保不是预热问题
+            retry_count = 0
+            max_retries = 2
+            
+            while warmup_cpu == 0.0 and retry_count < max_retries:
+                retry_count += 1
+                retry_wait = 0.3
+                print(f"  重试预热 (第{retry_count}次)... (等待 {retry_wait:.1f}秒)")
+                time.sleep(retry_wait)
+                warmup_cpu = self.process.cpu_percent(interval=0)
+            
+            if warmup_cpu > 0:
+                print(f"预热完成，初始CPU采样值: {warmup_cpu:.1f}%")
+            else:
+                print(f"预热完成，初始CPU采样值: {warmup_cpu:.1f}% (进程可能处于空闲状态)")
+            
+            self._cpu_warmed_up = True
             return True
+            
         except Exception as e:
             print(f"CPU预热警告: {e}")
+            # 即使预热失败也要标记为已尝试，避免后续重复调用
+            self._cpu_warmed_up = True
             return False
     
+    def _signal_handler_with_reason(self, signum, frame):
+        """处理中断信号，并记录退出原因"""
+        print("\n收到停止信号 (Ctrl+C/SIGTERM)，正在停止监控...")
+        self.exit_reason = "user_interrupt"
+        self.exit_details = "用户手动停止 (Ctrl+C 或 SIGTERM)"
+        self.running = False
+    
     def start(self):
-        """开始监控"""
-        # 设置信号处理
-        signal.signal(signal.SIGINT, self.signal_handler)
-        signal.signal(signal.SIGTERM, self.signal_handler)
+        """开始监控
+        
+        Returns:
+            bool: 监控是否成功完成
+        """
+        # 设置信号处理（带退出原因）
+        signal.signal(signal.SIGINT, self._signal_handler_with_reason)
+        signal.signal(signal.SIGTERM, self._signal_handler_with_reason)
+        
+        # 重置状态
+        self.samples.clear()
+        self.actual_intervals.clear()
+        self.missed_samples = 0
+        self.dropped_samples = 0
+        self.exit_reason = "unknown"
+        self.exit_details = ""
+        self._cpu_warmed_up = False
         
         # 查找进程
         if not self.find_process():
+            self.exit_reason = "process_not_found"
+            self.exit_details = "未找到目标进程"
             return False
         
         # CPU采样预热 - 确保首次采样获得真实值
@@ -234,7 +313,13 @@ class ProcessMonitor:
         # 使用绝对时间控制采样间隔，避免漂移
         # 计算下一次采样的目标时间
         next_sample_time = self.start_time
+        last_sample_time: Optional[float] = None
         sample_count = 0
+        expected_sample_count = 0
+        
+        # 计算预期的采样点数量（用于统计遗漏）
+        if self.duration:
+            expected_sample_count = int(self.duration / self.interval) + 1
         
         try:
             while self.running:
@@ -242,14 +327,33 @@ class ProcessMonitor:
                 
                 # 检查是否超过持续时间
                 if self.duration and (current_time - self.start_time) >= self.duration:
-                    print("\n达到监控持续时间，停止监控")
+                    self.exit_reason = "duration_reached"
+                    self.exit_details = f"达到预设监控持续时间 ({self.duration}秒)"
+                    print(f"\n{self.exit_details}，停止监控")
                     break
                 
                 # 检查是否到达下一次采样时间
                 if current_time >= next_sample_time:
+                    # 计算错过了多少个采样点
+                    elapsed_since_start = current_time - self.start_time
+                    expected_interval = int(elapsed_since_start / self.interval)
+                    actual_interval = len(self.samples)
+                    
+                    if expected_interval > actual_interval:
+                        missed = expected_interval - actual_interval
+                        self.missed_samples += missed
+                        if missed > 1:
+                            print(f"\n[警告] 系统负载过高，跳过了 {missed} 个采样点")
+                    
                     # 采样
                     sample = self.sample()
                     if sample:
+                        # 记录实际间隔（用于分析漂移）
+                        if last_sample_time is not None:
+                            actual_interval = sample['timestamp'] - last_sample_time
+                            self.actual_intervals.append(actual_interval)
+                        
+                        last_sample_time = sample['timestamp']
                         self.samples.append(sample)
                         sample_count += 1
                         
@@ -280,6 +384,9 @@ class ProcessMonitor:
                             next_sample_time = self.start_time + (intervals_since_start + 1) * self.interval
                     else:
                         # 进程不存在或无法访问
+                        if self.exit_reason == "unknown":
+                            self.exit_reason = "process_terminated"
+                            self.exit_details = "目标进程已终止或无法访问"
                         break
                 
                 # 计算需要等待的时间
@@ -289,7 +396,7 @@ class ProcessMonitor:
                 if sleep_time > 0:
                     # 分段睡眠，以便能够响应停止信号
                     # 每次最多睡0.1秒，然后检查状态
-                    sleep_step = 0.1
+                    sleep_step = 0.05  # 更小的步长，响应更快
                     while sleep_time > 0 and self.running:
                         actual_sleep = min(sleep_time, sleep_step)
                         time.sleep(actual_sleep)
@@ -299,10 +406,37 @@ class ProcessMonitor:
                     time.sleep(0.001)
                     
         except Exception as e:
-            print(f"\n监控错误: {e}")
+            self.exit_reason = "error"
+            self.exit_details = f"监控异常: {str(e)}"
+            print(f"\n{self.exit_details}")
         finally:
             self.running = False
-            print(f"\n\n监控结束，共采集 {len(self.samples)} 个样本")
+            
+            # 如果是用户中断但还没设置原因
+            if self.exit_reason == "unknown" and not self.running:
+                # 检查是否是正常结束
+                if self.duration:
+                    self.exit_reason = "duration_reached"
+                    self.exit_details = f"达到预设监控持续时间 ({self.duration}秒)"
+                else:
+                    self.exit_reason = "user_interrupt"
+                    self.exit_details = "用户手动停止"
+            
+            print(f"\n\n监控结束")
+            print(f"  退出原因: {self.exit_reason}")
+            print(f"  退出详情: {self.exit_details}")
+            print(f"  采集样本数: {len(self.samples)}")
+            
+            # 显示间隔统计（如果有足够数据）
+            if len(self.actual_intervals) > 0:
+                avg_interval = sum(self.actual_intervals) / len(self.actual_intervals)
+                min_interval = min(self.actual_intervals)
+                max_interval = max(self.actual_intervals)
+                print(f"  实际间隔统计: 平均={avg_interval:.3f}s, 最小={min_interval:.3f}s, 最大={max_interval:.3f}s")
+            
+            if self.missed_samples > 0:
+                print(f"  [警告] 遗漏采样点: {self.missed_samples} 个 (系统负载过高)")
+            
             return True
     
     def calculate_statistics(self) -> Dict[str, Dict[str, float]]:
@@ -316,15 +450,15 @@ class ProcessMonitor:
         thread_values = [s['threads'] for s in self.samples]
         fd_values = [s['fds'] for s in self.samples]
         
-        def stats(values: List[float]) -> Dict[str, float]:
-            """计算单个指标的统计数据"""
+        def stats_float(values: List[float]) -> Dict[str, float]:
+            """计算浮点型指标的统计数据"""
             if not values:
                 return {}
             
             v_min = min(values)
             v_max = max(values)
             v_avg = sum(values) / len(values)
-            v_fluctuation = v_max - v_min  # 波动幅度
+            v_fluctuation = v_max - v_min
             
             return {
                 'min': round(v_min, 2),
@@ -333,11 +467,28 @@ class ProcessMonitor:
                 'fluctuation': round(v_fluctuation, 2)
             }
         
+        def stats_integer(values: List[float]) -> Dict[str, float]:
+            """计算整数型指标的统计数据（平均值四舍五入取整）"""
+            if not values:
+                return {}
+            
+            v_min = min(values)
+            v_max = max(values)
+            v_avg = sum(values) / len(values)
+            v_fluctuation = v_max - v_min
+            
+            return {
+                'min': float(int(v_min)),
+                'max': float(int(v_max)),
+                'avg': float(round(v_avg)),  # 四舍五入取整
+                'fluctuation': float(int(v_fluctuation))
+            }
+        
         return {
-            'cpu_percent': stats(cpu_values),
-            'memory_rss_mb': stats(rss_values),
-            'threads': stats(thread_values),
-            'fds': stats(fd_values)
+            'cpu_percent': stats_float(cpu_values),
+            'memory_rss_mb': stats_float(rss_values),
+            'threads': stats_integer(thread_values),  # 整数类型
+            'fds': stats_integer(fd_values)  # 整数类型
         }
     
     def save_csv(self) -> str:
@@ -505,13 +656,24 @@ class ProcessMonitor:
     def print_summary(self):
         """打印统计摘要"""
         stats = self.calculate_statistics()
-        if not stats:
-            print("没有数据可生成摘要")
-            return
         
         print("\n" + "=" * 60)
         print("监控统计摘要")
         print("=" * 60)
+        
+        # 显示退出原因
+        print(f"\n【监控结果】")
+        print(f"  退出原因: {self.exit_reason}")
+        print(f"  退出详情: {self.exit_details}")
+        print(f"  采集样本数: {len(self.samples)}")
+        
+        if self.missed_samples > 0:
+            print(f"  [警告] 遗漏采样点: {self.missed_samples} 个")
+        
+        if not stats:
+            print("\n没有数据可生成详细统计")
+            print("\n" + "=" * 60)
+            return
         
         print("\n【CPU 使用率】")
         cpu = stats['cpu_percent']
@@ -531,14 +693,14 @@ class ProcessMonitor:
         threads = stats['threads']
         print(f"  最小值: {int(threads['min']):>6d}")
         print(f"  最大值: {int(threads['max']):>6d}")
-        print(f"  平均值: {threads['avg']:>6.2f}")
+        print(f"  平均值: {int(threads['avg']):>6d}")
         print(f"  波动幅度: {int(threads['fluctuation']):>6d}")
         
         print("\n【文件描述符数】")
         fds = stats['fds']
         print(f"  最小值: {int(fds['min']):>6d}")
         print(f"  最大值: {int(fds['max']):>6d}")
-        print(f"  平均值: {fds['avg']:>6.2f}")
+        print(f"  平均值: {int(fds['avg']):>6d}")
         print(f"  波动幅度: {int(fds['fluctuation']):>6d}")
         
         print("\n" + "=" * 60)
