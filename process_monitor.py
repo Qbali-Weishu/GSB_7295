@@ -24,6 +24,20 @@ try:
     matplotlib.use('Agg')  # 非交互式后端
     import matplotlib.pyplot as plt
     import matplotlib.dates as mdates
+    
+    # 设置中文字体
+    import platform
+    system = platform.system()
+    if system == 'Windows':
+        plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'SimSun', 'Arial Unicode MS']
+    elif system == 'Darwin':  # macOS
+        plt.rcParams['font.sans-serif'] = ['Arial Unicode MS', 'PingFang SC', 'STHeiti', 'Hiragino Sans GB']
+    else:  # Linux
+        plt.rcParams['font.sans-serif'] = ['WenQuanYi Micro Hei', 'Noto Sans CJK SC', 'Droid Sans Fallback']
+    
+    plt.rcParams['axes.unicode_minus'] = False  # 解决负号显示问题
+    plt.rcParams['font.size'] = 10
+    
     MATPLOTLIB_AVAILABLE = True
 except ImportError:
     MATPLOTLIB_AVAILABLE = False
@@ -95,9 +109,15 @@ class ProcessMonitor:
                 return False
     
     def sample(self) -> Optional[Dict[str, Any]]:
-        """采集一次进程数据"""
+        """采集一次进程数据
+        
+        注意：CPU采样依赖于之前的调用（通过_cpu_warmup预热）
+        psutil.cpu_percent(interval=0) 返回自上次调用以来的CPU百分比
+        """
         if not self.process:
             return None
+        
+        sample_time = time.time()
         
         try:
             # 检查进程是否还在运行
@@ -105,8 +125,9 @@ class ProcessMonitor:
                 print(f"\n进程 {self.pid} 已停止运行")
                 return None
             
-            # 获取CPU百分比（需要调用两次才能得到准确值）
-            cpu_percent = self.process.cpu_percent(interval=0.1)
+            # 获取CPU百分比（使用interval=0，返回自上次调用以来的百分比）
+            # 这需要配合_cpu_warmup预热和绝对时间间隔控制才能获得准确值
+            cpu_percent = self.process.cpu_percent(interval=0)
             
             # 获取内存信息
             mem_info = self.process.memory_info()
@@ -128,8 +149,8 @@ class ProcessMonitor:
                 num_fds = 0
             
             sample = {
-                'timestamp': time.time(),
-                'datetime': datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3],
+                'timestamp': sample_time,
+                'datetime': datetime.fromtimestamp(sample_time).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3],
                 'cpu_percent': cpu_percent,
                 'memory_rss_bytes': mem_info.rss,
                 'memory_rss_mb': mem_info.rss / (1024 * 1024),
@@ -154,6 +175,38 @@ class ProcessMonitor:
         print("\n收到停止信号，正在停止监控...")
         self.running = False
     
+    def _cpu_warmup(self):
+        """CPU采样预热 - 确保首次采样能获得真实值
+        
+        psutil的cpu_percent工作原理:
+        - 第一次调用(interval=0): 返回0.0，但记录当前时间戳
+        - 第二次调用(interval=0): 返回自上次调用以来的CPU百分比
+        
+        为了确保首次采样就有真实值，我们需要:
+        1. 先调用一次cpu_percent(interval=0) 记录基准时间
+        2. 等待一个完整的采样间隔
+        3. 这样第一次正式采样就能获得真实值
+        """
+        try:
+            # 第一次调用：记录基准时间
+            self.process.cpu_percent(interval=0)
+            
+            # 预热间隔：使用采样间隔的一半或0.5秒（取较小值），但至少0.2秒
+            warmup_interval = min(self.interval / 2, 0.5)
+            warmup_interval = max(warmup_interval, 0.2)
+            
+            print(f"CPU采样预热中... (等待 {warmup_interval:.1f}秒)")
+            time.sleep(warmup_interval)
+            
+            # 第二次调用：获取预热后的CPU值（仅用于验证，不记录）
+            warmup_cpu = self.process.cpu_percent(interval=0)
+            print(f"预热完成，初始CPU采样值: {warmup_cpu:.1f}%")
+            
+            return True
+        except Exception as e:
+            print(f"CPU预热警告: {e}")
+            return False
+    
     def start(self):
         """开始监控"""
         # 设置信号处理
@@ -164,11 +217,8 @@ class ProcessMonitor:
         if not self.find_process():
             return False
         
-        # 初始化第一次CPU调用
-        try:
-            self.process.cpu_percent(interval=0)
-        except Exception:
-            pass
+        # CPU采样预热 - 确保首次采样获得真实值
+        self._cpu_warmup()
         
         print(f"\n开始监控进程 {self.pid}")
         print(f"采样间隔: {self.interval}秒")
@@ -180,35 +230,74 @@ class ProcessMonitor:
         
         self.running = True
         self.start_time = time.time()
+        
+        # 使用绝对时间控制采样间隔，避免漂移
+        # 计算下一次采样的目标时间
+        next_sample_time = self.start_time
         sample_count = 0
         
         try:
             while self.running:
+                current_time = time.time()
+                
                 # 检查是否超过持续时间
-                if self.duration and (time.time() - self.start_time) >= self.duration:
+                if self.duration and (current_time - self.start_time) >= self.duration:
                     print("\n达到监控持续时间，停止监控")
                     break
                 
-                # 采样
-                sample = self.sample()
-                if sample:
-                    self.samples.append(sample)
-                    sample_count += 1
-                    
-                    # 实时显示简单状态
-                    status_line = (f"\r[{sample['datetime']}] "
-                                  f"CPU: {sample['cpu_percent']:5.1f}% | "
-                                  f"RSS: {sample['memory_rss_mb']:8.2f}MB | "
-                                  f"Threads: {sample['threads']:4d} | "
-                                  f"FDs: {sample['fds']:4d}")
-                    print(status_line, end="", flush=True)
+                # 检查是否到达下一次采样时间
+                if current_time >= next_sample_time:
+                    # 采样
+                    sample = self.sample()
+                    if sample:
+                        self.samples.append(sample)
+                        sample_count += 1
+                        
+                        # 实时显示简单状态
+                        status_line = (f"\r[{sample['datetime']}] "
+                                      f"CPU: {sample['cpu_percent']:5.1f}% | "
+                                      f"RSS: {sample['memory_rss_mb']:8.2f}MB | "
+                                      f"Threads: {sample['threads']:4d} | "
+                                      f"FDs: {sample['fds']:4d}")
+                        print(status_line, end="", flush=True)
+                        
+                        # 计算下一次采样的绝对时间
+                        # 使用整数倍的间隔，避免累积漂移
+                        # 例如：如果间隔是1秒，采样时间应该是 0s, 1s, 2s, 3s...
+                        # 而不是基于当前时间的相对时间
+                        
+                        # 方法1：从开始时间计算，应该在第几个间隔点
+                        elapsed = sample['timestamp'] - self.start_time
+                        intervals_passed = int(elapsed / self.interval)
+                        next_sample_time = self.start_time + (intervals_passed + 1) * self.interval
+                        
+                        # 方法2：如果落后太多（超过1个间隔），直接跳到下一个整数倍间隔
+                        # 这可以防止在系统负载高时累积过多延迟
+                        now = time.time()
+                        if now > next_sample_time + self.interval:
+                            # 计算当前时间对应的间隔序号
+                            intervals_since_start = int((now - self.start_time) / self.interval)
+                            next_sample_time = self.start_time + (intervals_since_start + 1) * self.interval
+                    else:
+                        # 进程不存在或无法访问
+                        break
+                
+                # 计算需要等待的时间
+                now = time.time()
+                sleep_time = next_sample_time - now
+                
+                if sleep_time > 0:
+                    # 分段睡眠，以便能够响应停止信号
+                    # 每次最多睡0.1秒，然后检查状态
+                    sleep_step = 0.1
+                    while sleep_time > 0 and self.running:
+                        actual_sleep = min(sleep_time, sleep_step)
+                        time.sleep(actual_sleep)
+                        sleep_time -= actual_sleep
                 else:
-                    # 进程不存在或无法访问
-                    break
-                
-                # 等待下一次采样
-                time.sleep(max(0, self.interval - 0.1))  # 减去采样本身的时间
-                
+                    # 已经超时，立即采样（但让出一点CPU时间）
+                    time.sleep(0.001)
+                    
         except Exception as e:
             print(f"\n监控错误: {e}")
         finally:
@@ -277,7 +366,7 @@ class ProcessMonitor:
             return ""
     
     def generate_charts(self) -> List[str]:
-        """生成分析图表"""
+        """生成分析图表 - 时间序列图"""
         if not MATPLOTLIB_AVAILABLE:
             print("matplotlib 不可用，跳过图表生成")
             return []
@@ -290,103 +379,128 @@ class ProcessMonitor:
         
         # 准备数据
         timestamps = [datetime.fromtimestamp(s['timestamp']) for s in self.samples]
+        sample_indices = list(range(len(self.samples)))
         cpu_values = [s['cpu_percent'] for s in self.samples]
         rss_values = [s['memory_rss_mb'] for s in self.samples]
         thread_values = [s['threads'] for s in self.samples]
         fd_values = [s['fds'] for s in self.samples]
         
-        # 创建子图布局
-        fig, axes = plt.subplots(4, 1, figsize=(12, 16))
-        fig.suptitle(f'进程监控报告 (PID: {self.pid})', fontsize=14, fontweight='bold')
+        # ========== 图表1：时间为横轴的综合时间序列图 ==========
+        fig1, axes = plt.subplots(4, 1, figsize=(14, 12))
+        fig1.suptitle(f'进程监控报告 (PID: {self.pid}) - 时间序列分析', 
+                      fontsize=14, fontweight='bold')
         
         # 1. CPU使用率图
         ax1 = axes[0]
-        ax1.plot(timestamps, cpu_values, 'b-', linewidth=1, label='CPU %')
-        ax1.fill_between(timestamps, cpu_values, alpha=0.3, color='blue')
+        ax1.plot(timestamps, cpu_values, 'b-', linewidth=1.2, marker='o', 
+                 markersize=3, alpha=0.7, label='CPU %')
+        ax1.fill_between(timestamps, cpu_values, alpha=0.2, color='blue')
         ax1.set_ylabel('CPU 使用率 (%)')
-        ax1.set_title('CPU 使用率趋势')
-        ax1.grid(True, alpha=0.3)
+        ax1.set_title('CPU 使用率趋势（时间轴）')
+        ax1.grid(True, alpha=0.3, linestyle='--')
         ax1.legend(loc='upper right')
         ax1.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M:%S'))
         
         # 2. 内存RSS图
         ax2 = axes[1]
-        ax2.plot(timestamps, rss_values, 'g-', linewidth=1, label='RSS (MB)')
-        ax2.fill_between(timestamps, rss_values, alpha=0.3, color='green')
+        ax2.plot(timestamps, rss_values, 'g-', linewidth=1.2, marker='s', 
+                 markersize=3, alpha=0.7, label='RSS (MB)')
+        ax2.fill_between(timestamps, rss_values, alpha=0.2, color='green')
         ax2.set_ylabel('内存 RSS (MB)')
-        ax2.set_title('内存使用趋势')
-        ax2.grid(True, alpha=0.3)
+        ax2.set_title('内存使用趋势（时间轴）')
+        ax2.grid(True, alpha=0.3, linestyle='--')
         ax2.legend(loc='upper right')
         ax2.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M:%S'))
         
         # 3. 线程数图
         ax3 = axes[2]
-        ax3.plot(timestamps, thread_values, 'r-', linewidth=1, label='线程数')
-        ax3.fill_between(timestamps, thread_values, alpha=0.3, color='red')
+        ax3.plot(timestamps, thread_values, 'r-', linewidth=1.2, marker='^', 
+                 markersize=3, alpha=0.7, label='线程数')
+        ax3.fill_between(timestamps, thread_values, alpha=0.2, color='red')
         ax3.set_ylabel('线程数量')
-        ax3.set_title('线程数变化趋势')
-        ax3.grid(True, alpha=0.3)
+        ax3.set_title('线程数变化趋势（时间轴）')
+        ax3.grid(True, alpha=0.3, linestyle='--')
         ax3.legend(loc='upper right')
         ax3.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M:%S'))
         
         # 4. 文件描述符数图
         ax4 = axes[3]
-        ax4.plot(timestamps, fd_values, 'purple', linewidth=1, label='FD数')
-        ax4.fill_between(timestamps, fd_values, alpha=0.3, color='purple')
+        ax4.plot(timestamps, fd_values, 'purple', linewidth=1.2, marker='D', 
+                 markersize=3, alpha=0.7, label='FD数')
+        ax4.fill_between(timestamps, fd_values, alpha=0.2, color='purple')
         ax4.set_ylabel('文件描述符数')
-        ax4.set_title('文件描述符变化趋势')
+        ax4.set_title('文件描述符变化趋势（时间轴）')
         ax4.set_xlabel('时间')
-        ax4.grid(True, alpha=0.3)
+        ax4.grid(True, alpha=0.3, linestyle='--')
         ax4.legend(loc='upper right')
         ax4.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M:%S'))
         
         # 自动调整日期标签
-        fig.autofmt_xdate()
+        fig1.autofmt_xdate()
         plt.tight_layout(rect=[0, 0, 1, 0.96])
         
-        # 保存主图表
-        main_chart = f"{self.output_prefix}_overview.png"
-        plt.savefig(main_chart, dpi=100, bbox_inches='tight')
-        generated_charts.append(main_chart)
-        print(f"总览图表已保存到: {os.path.abspath(main_chart)}")
-        plt.close(fig)
+        # 保存时间轴图表
+        time_chart = f"{self.output_prefix}_timeseries.png"
+        plt.savefig(time_chart, dpi=120, bbox_inches='tight')
+        generated_charts.append(time_chart)
+        print(f"时间序列图表已保存到: {os.path.abspath(time_chart)}")
+        plt.close(fig1)
         
-        # 生成火焰图样式的CPU使用率图
-        self._generate_cpu_flamechart(timestamps, cpu_values)
-        flame_chart = f"{self.output_prefix}_cpu_flame.png"
-        generated_charts.append(flame_chart)
+        # ========== 图表2：采样序号为横轴的详细分析图 ==========
+        fig2, axes2 = plt.subplots(2, 2, figsize=(14, 10))
+        fig2.suptitle(f'进程监控报告 (PID: {self.pid}) - 采样点详细分析', 
+                      fontsize=14, fontweight='bold')
+        
+        # CPU使用率（采样序号横轴）
+        ax_cpu = axes2[0, 0]
+        ax_cpu.plot(sample_indices, cpu_values, 'b-', linewidth=1.5, alpha=0.8)
+        ax_cpu.scatter(sample_indices, cpu_values, c=cpu_values, cmap='Blues', 
+                       alpha=0.7, s=40, edgecolors='none')
+        ax_cpu.set_xlabel('采样序号')
+        ax_cpu.set_ylabel('CPU 使用率 (%)')
+        ax_cpu.set_title('CPU 使用率（采样序号）')
+        ax_cpu.grid(True, alpha=0.3, linestyle='--')
+        
+        # 内存使用（采样序号横轴）
+        ax_mem = axes2[0, 1]
+        ax_mem.plot(sample_indices, rss_values, 'g-', linewidth=1.5, alpha=0.8)
+        ax_mem.scatter(sample_indices, rss_values, c=rss_values, cmap='Greens', 
+                       alpha=0.7, s=40, edgecolors='none')
+        ax_mem.set_xlabel('采样序号')
+        ax_mem.set_ylabel('内存 RSS (MB)')
+        ax_mem.set_title('内存使用（采样序号）')
+        ax_mem.grid(True, alpha=0.3, linestyle='--')
+        
+        # 线程数（采样序号横轴）
+        ax_thread = axes2[1, 0]
+        ax_thread.step(sample_indices, thread_values, 'r-', linewidth=1.5, 
+                       where='post', alpha=0.8)
+        ax_thread.scatter(sample_indices, thread_values, c='red', alpha=0.7, s=40)
+        ax_thread.set_xlabel('采样序号')
+        ax_thread.set_ylabel('线程数量')
+        ax_thread.set_title('线程数变化（采样序号）')
+        ax_thread.grid(True, alpha=0.3, linestyle='--')
+        
+        # 文件描述符数（采样序号横轴）
+        ax_fd = axes2[1, 1]
+        ax_fd.step(sample_indices, fd_values, 'purple', linewidth=1.5, 
+                   where='post', alpha=0.8)
+        ax_fd.scatter(sample_indices, fd_values, c='purple', alpha=0.7, s=40)
+        ax_fd.set_xlabel('采样序号')
+        ax_fd.set_ylabel('文件描述符数')
+        ax_fd.set_title('文件描述符变化（采样序号）')
+        ax_fd.grid(True, alpha=0.3, linestyle='--')
+        
+        plt.tight_layout(rect=[0, 0, 1, 0.96])
+        
+        # 保存采样序号图表
+        sample_chart = f"{self.output_prefix}_sampling.png"
+        plt.savefig(sample_chart, dpi=120, bbox_inches='tight')
+        generated_charts.append(sample_chart)
+        print(f"采样点分析图表已保存到: {os.path.abspath(sample_chart)}")
+        plt.close(fig2)
         
         return generated_charts
-    
-    def _generate_cpu_flamechart(self, timestamps, cpu_values):
-        """生成类似火焰图的CPU使用图"""
-        if not MATPLOTLIB_AVAILABLE:
-            return
-        
-        fig, ax = plt.subplots(figsize=(14, 6))
-        
-        # 创建颜色映射：CPU越高颜色越红
-        norm = plt.Normalize(min(cpu_values), max(cpu_values))
-        colors = plt.cm.Reds(norm(cpu_values))
-        
-        # 绘制条形图（类似火焰图效果）
-        bars = ax.bar(range(len(timestamps)), cpu_values, color=colors, edgecolor='none')
-        
-        ax.set_xlabel('采样点')
-        ax.set_ylabel('CPU 使用率 (%)')
-        ax.set_title(f'CPU 使用率火焰图 (PID: {self.pid})')
-        ax.grid(True, alpha=0.3, axis='y')
-        
-        # 添加颜色条
-        sm = plt.cm.ScalarMappable(cmap='Reds', norm=norm)
-        sm.set_array([])
-        cbar = fig.colorbar(sm, ax=ax)
-        cbar.set_label('CPU 使用率 (%)')
-        
-        plt.tight_layout()
-        plt.savefig(f"{self.output_prefix}_cpu_flame.png", dpi=100, bbox_inches='tight')
-        print(f"CPU火焰图已保存到: {os.path.abspath(f'{self.output_prefix}_cpu_flame.png')}")
-        plt.close(fig)
     
     def print_summary(self):
         """打印统计摘要"""

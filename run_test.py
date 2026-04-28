@@ -30,7 +30,14 @@ def run_test():
     print()
     
     # 清理旧的输出文件
-    for f in ['test_monitor.csv', 'test_monitor_overview.png', 'test_monitor_cpu_flame.png']:
+    old_files = [
+        'test_monitor.csv', 
+        'test_monitor_overview.png', 
+        'test_monitor_cpu_flame.png',
+        'test_monitor_timeseries.png',
+        'test_monitor_sampling.png'
+    ]
+    for f in old_files:
         if os.path.exists(f):
             os.remove(f)
             print(f"已清理旧文件: {f}")
@@ -219,8 +226,8 @@ def run_test():
     print("-" * 70)
     
     chart_files = [
-        ('test_monitor_overview.png', '总览图表'),
-        ('test_monitor_cpu_flame.png', 'CPU火焰图')
+        ('test_monitor_timeseries.png', '时间序列图表（时间轴）'),
+        ('test_monitor_sampling.png', '采样点分析图表（采样序号轴）')
     ]
     
     for chart_file, chart_name in chart_files:

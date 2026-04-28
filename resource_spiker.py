@@ -38,6 +38,7 @@ class ResourceSpiker:
         
         self.running = True
         self.threads: List[threading.Thread] = []
+        self.worker_stop_events: List[threading.Event] = []  # 用于停止工作线程的事件
         self.memory_blocks: List[bytearray] = []
         self.open_fds: List[int] = []
         self.temp_dir = tempfile.mkdtemp(prefix="spiker_")
@@ -84,28 +85,57 @@ class ResourceSpiker:
     def create_threads(self, count: int):
         """创建工作线程"""
         for i in range(count):
+            # 为每个线程创建一个独立的停止事件
+            stop_event = threading.Event()
             t = threading.Thread(
                 target=self._worker_thread,
+                args=(stop_event,),
                 name=f"SpikerThread-{len(self.threads)+i+1}",
                 daemon=True
             )
             t.start()
             self.threads.append(t)
+            self.worker_stop_events.append(stop_event)
         print(f"[线程] 已创建 {count} 个线程，当前: {len(self.threads)} 个")
     
-    def _worker_thread(self):
-        """工作线程函数 - 持续运行直到被停止"""
-        while self.running:
+    def _worker_thread(self, stop_event: threading.Event):
+        """工作线程函数 - 持续运行直到被停止
+        
+        Args:
+            stop_event: 用于通知线程停止的事件
+        """
+        while not stop_event.is_set() and self.running:
             # 进行一些轻量级计算
             _ = sum(range(100))
-            time.sleep(0.1)
+            # 使用 wait 替代 sleep，以便可以立即响应停止事件
+            stop_event.wait(timeout=0.1)
     
     def stop_threads(self):
-        """停止所有线程"""
-        # 线程是daemon的，只需等待它们结束
+        """停止所有线程 - 真正终止线程并等待它们结束"""
         old_count = len(self.threads)
-        self.threads = []
-        print(f"[线程] 已停止 {old_count} 个线程")
+        if old_count == 0:
+            return
+        
+        print(f"[线程] 正在停止 {old_count} 个线程...")
+        
+        # 1. 设置所有停止事件
+        for event in self.worker_stop_events:
+            event.set()
+        
+        # 2. 等待所有线程结束（最多等待2秒）
+        for i, t in enumerate(self.threads):
+            try:
+                t.join(timeout=2.0)
+                if t.is_alive():
+                    print(f"[线程] 警告: 线程 {i+1} 未能在超时时间内结束")
+            except Exception as e:
+                print(f"[线程] 等待线程结束时出错: {e}")
+        
+        # 3. 清空列表
+        self.threads.clear()
+        self.worker_stop_events.clear()
+        
+        print(f"[线程] 已停止 {old_count} 个线程，当前: {len(self.threads)} 个")
     
     def open_files(self, count: int):
         """打开临时文件"""
